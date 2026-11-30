@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X One-Tap Block
 // @namespace    taq.x-one-tap-block
-// @version      1.4
+// @version      1.5
 // @description  タイムラインの各ポストに🚫ボタンを追加。1タップでブロック（メニュー→ブロック→確認 を自動で踏む）。GIF付きのポストには1タップで.gif保存するボタンも出す
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -153,6 +153,11 @@
       const src = v.currentSrc || v.src || v.querySelector('source')?.src || '';
       if (/^https:\/\/video\.twimg\.com\/tweet_video\//.test(src)) return src;
       const m = (v.poster || '').match(/\/tweet_video_thumb\/([^./?]+)/);
+      if (m) return `https://video.twimg.com/tweet_video/${m[1]}.mp4`;
+    }
+    // 自動再生が止まっていると <video> は無く、サムネ画像だけが置かれる
+    for (const img of article.querySelectorAll('img[src*="/tweet_video_thumb/"]')) {
+      const m = img.src.match(/\/tweet_video_thumb\/([^./?]+)/);
       if (m) return `https://video.twimg.com/tweet_video/${m[1]}.mp4`;
     }
     return null;
