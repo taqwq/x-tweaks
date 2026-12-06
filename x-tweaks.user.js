@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         X Tweaks
 // @namespace    taq.x-one-tap-block
-// @version      1.6
-// @description  タイムラインの各ポストに🚫ボタンを追加。1タップでブロック（メニュー→ブロック→確認 を自動で踏む）。GIF付きのポストには1タップで.gif保存するボタンも出す。しおりのボタンでポストをナレッジ用に控える（ダウンロードに x-inbox-ID.json を落とす）
+// @version      1.7
+// @description  タイムラインの各ポストに🚫ボタンを追加。1タップでブロック（メニュー→ブロック→確認 を自動で踏む）。GIF付きのポストには1タップで.gif保存するボタンも出す。しおりのボタンでポストをナレッジ用に保存する（ダウンロードに x-inbox-ID.json を落とす）
 // @match        https://x.com/*
 // @match        https://twitter.com/*
 // @run-at       document-idle
@@ -90,7 +90,7 @@
     return svg;
   }
 
-  // 控えるアイコン（しおり＋足す印）
+  // 保存アイコン（しおり＋足す印）
   function makeKeepIcon() {
     const NS = 'http://www.w3.org/2000/svg';
     const svg = document.createElementNS(NS, 'svg');
@@ -405,13 +405,13 @@
     block.parentElement.insertBefore(btn, block);
   }
 
-  // ---- 控える（mev-radar の x-inbox へ） ----
+  // ---- 保存する（mev-radar の x-inbox へ） ----
   // ポストの URL と本文を小さな JSON にして「ダウンロード」フォルダに落とす。
   // mev-radar の自動収集（30分ごと）が x-inbox-*.json を拾い、本文を取り直して台帳に入れる。
   function keepPost(article, btn) {
     const link = article.querySelector('a[href*="/status/"] time')?.closest('a');
     const m = link?.href.match(/\/([A-Za-z0-9_]+)\/status\/(\d+)/);
-    if (!m) { flash(btn, 'ポストの URL が見つからない', 'ナレッジに控える'); return; }
+    if (!m) { flash(btn, 'ポストの URL が見つからない', 'ナレッジに保存する'); return; }
     const data = {
       url: `https://x.com/${m[1]}/status/${m[2]}`,
       id: m[2],
@@ -425,7 +425,7 @@
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 10000);
     btn.dataset.state = 'done';
-    btn.title = '控えた';
+    btn.title = '保存した';
   }
 
   function injectKeep(article, before) {
@@ -434,8 +434,8 @@
     btn.className = `${BTN_CLASS} ${KEEP_CLASS}`;
     btn.type = 'button';
     btn.appendChild(makeKeepIcon());
-    btn.title = 'ナレッジに控える';
-    btn.setAttribute('aria-label', 'ナレッジに控える');
+    btn.title = 'ナレッジに保存する';
+    btn.setAttribute('aria-label', 'ナレッジに保存する');
     btn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
