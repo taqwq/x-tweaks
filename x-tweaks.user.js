@@ -1,14 +1,14 @@
 // ==UserScript==
-// @name         X One-Tap Block
+// @name         X Tweaks
 // @namespace    taq.x-one-tap-block
-// @version      1.5
-// @description  タイムラインの各ポストに🚫ボタンを追加。1タップでブロック（メニュー→ブロック→確認 を自動で踏む）。GIF付きのポストには1タップで.gif保存するボタンも出す
+// @version      1.6
+// @description  タイムラインの各ポストに🚫ボタンを追加。1タップでブロック（メニュー→ブロック→確認 を自動で踏む）。GIF付きのポストには1タップで.gif保存するボタンも出す。しおりのボタンでポストをナレッジ用に控える（ダウンロードに x-inbox-ID.json を落とす）
 // @match        https://x.com/*
 // @match        https://twitter.com/*
 // @run-at       document-idle
 // @grant        none
-// @updateURL    https://raw.githubusercontent.com/taqwq/x-one-tap-block/main/x-one-tap-block.user.js
-// @downloadURL  https://raw.githubusercontent.com/taqwq/x-one-tap-block/main/x-one-tap-block.user.js
+// @updateURL    https://raw.githubusercontent.com/taqwq/x-tweaks/main/x-tweaks.user.js
+// @downloadURL  https://raw.githubusercontent.com/taqwq/x-tweaks/main/x-tweaks.user.js
 // ==/UserScript==
 
 (() => {
@@ -17,6 +17,7 @@
   const BTN_CLASS = 'otb-btn';
   const BUSY_CLASS = 'otb-busy';
   const GIF_CLASS = 'otb-gif';
+  const KEEP_CLASS = 'otb-keep';
 
   // GIF変換の設定：幅の上限、1コマの長さ（1/100秒）、コマ数の上限
   const GIF_MAX_W = 480;
@@ -47,6 +48,10 @@
     .${GIF_CLASS}:focus-visible::before { box-shadow: 0 0 0 2px rgba(29, 155, 240, .5); }
     .${GIF_CLASS}[data-state="busy"] { color: rgb(29, 155, 240); animation: otb-pulse 1s ease-in-out infinite; cursor: progress; }
     @keyframes otb-pulse { 50% { opacity: .35; } }
+    .${KEEP_CLASS}:hover { color: rgb(0, 186, 124); }
+    .${KEEP_CLASS}:hover::before { background-color: rgba(0, 186, 124, .1); }
+    .${KEEP_CLASS}:focus-visible::before { box-shadow: 0 0 0 2px rgba(0, 186, 124, .5); }
+    .${KEEP_CLASS}[data-state="done"] { color: rgb(0, 186, 124); }
     body.${BUSY_CLASS} [role="menu"],
     body.${BUSY_CLASS} [data-testid="Dropdown"],
     body.${BUSY_CLASS} [role="alertdialog"],
@@ -81,6 +86,20 @@
     })) svg.setAttribute(k, v);
     const path = document.createElementNS(NS, 'path');
     path.setAttribute('d', 'M12 3.75v11.5M7.25 10.5L12 15.25l4.75-4.75M4.25 16.5v2.25c0 .83.67 1.5 1.5 1.5h12.5c.83 0 1.5-.67 1.5-1.5V16.5');
+    svg.append(path);
+    return svg;
+  }
+
+  // 控えるアイコン（しおり＋足す印）
+  function makeKeepIcon() {
+    const NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(NS, 'svg');
+    for (const [k, v] of Object.entries({
+      viewBox: '0 0 24 24', 'aria-hidden': 'true', fill: 'none',
+      stroke: 'currentColor', 'stroke-width': '1.75', 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+    })) svg.setAttribute(k, v);
+    const path = document.createElementNS(NS, 'path');
+    path.setAttribute('d', 'M6.25 4.75c0-.55.45-1 1-1h9.5c.55 0 1 .45 1 1v15.5L12 16.5l-5.75 3.75V4.75zM12 7.5v5.5M9.25 10.25h5.5');
     svg.append(path);
     return svg;
   }
@@ -362,7 +381,7 @@
       delete btn.dataset.state;
       btn.title = 'GIFを保存';
     } catch (err) {
-      console.error('[x-one-tap-block] GIF保存に失敗', err);
+      console.error('[x-tweaks] GIF保存に失敗', err);
       delete btn.dataset.state;
       flash(btn, 'GIF保存に失敗: ' + err.message, 'GIFを保存');
     }
@@ -386,6 +405,45 @@
     block.parentElement.insertBefore(btn, block);
   }
 
+  // ---- 控える（mev-radar の x-inbox へ） ----
+  // ポストの URL と本文を小さな JSON にして「ダウンロード」フォルダに落とす。
+  // mev-radar の自動収集（30分ごと）が x-inbox-*.json を拾い、本文を取り直して台帳に入れる。
+  function keepPost(article, btn) {
+    const link = article.querySelector('a[href*="/status/"] time')?.closest('a');
+    const m = link?.href.match(/\/([A-Za-z0-9_]+)\/status\/(\d+)/);
+    if (!m) { flash(btn, 'ポストの URL が見つからない', 'ナレッジに控える'); return; }
+    const data = {
+      url: `https://x.com/${m[1]}/status/${m[2]}`,
+      id: m[2],
+      author: m[1],
+      text: article.querySelector('[data-testid="tweetText"]')?.innerText ?? '',
+      kept_at: new Date().toISOString(),
+    };
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' }));
+    a.download = `x-inbox-${m[2]}.json`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    btn.dataset.state = 'done';
+    btn.title = '控えた';
+  }
+
+  function injectKeep(article, before) {
+    if (article.querySelector('.' + KEEP_CLASS)) return;
+    const btn = document.createElement('button');
+    btn.className = `${BTN_CLASS} ${KEEP_CLASS}`;
+    btn.type = 'button';
+    btn.appendChild(makeKeepIcon());
+    btn.title = 'ナレッジに控える';
+    btn.setAttribute('aria-label', 'ナレッジに控える');
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      keepPost(article, btn);
+    });
+    before.parentElement.insertBefore(btn, before);
+  }
+
   function inject(article) {
     const caret = article.querySelector('[data-testid="caret"]');
     if (!caret) return;
@@ -405,6 +463,7 @@
 
     // 「…」ボタンの左隣（同じ横並びコンテナ内）に置く
     caret.parentElement.insertBefore(btn, caret);
+    injectKeep(article, btn);
     injectGif(article, caret);
   }
 
