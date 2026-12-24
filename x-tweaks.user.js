@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Tweaks
 // @namespace    taq.x-one-tap-block
-// @version      1.8
+// @version      1.9
 // @description  タイムラインの各ポストに🚫ボタンを追加。1タップでブロック（メニュー→ブロック→確認 を自動で踏む）。GIF付きのポストには1タップで.gif保存するボタンも出す
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -24,11 +24,12 @@
   const GIF_MAX_FRAMES = 400;
 
   // 処理中はメニューと確認ダイアログを透明化して「1タップ」に見せる
-  const style = document.createElement('style');
-  style.textContent = `
+  // （<style>だとXの描き直しで<head>ごと消えたり、CSPで弾かれたりし得るので、スタイルシートを直接足す）
+  const sheet = new CSSStyleSheet();
+  sheet.replaceSync(`
     /* Xの「…」「Grok」と同じ寸法：アイコン18.75px、隣との間隔8px、ホバー円は疑似要素で外側に広げる */
     .${BTN_CLASS} {
-      position: relative; display: flex; align-items: center; justify-content: center;
+      position: relative; display: flex; flex: none; align-items: center; justify-content: center;
       width: 18.75px; height: 20px; margin: 0 8px 0 0; padding: 0;
       background: none; border: none; outline: none; cursor: pointer;
       color: rgb(113, 118, 123); transition: color .2s;
@@ -50,10 +51,11 @@
     body.${BUSY_CLASS} [role="menu"],
     body.${BUSY_CLASS} [data-testid="Dropdown"],
     body.${BUSY_CLASS} [role="alertdialog"],
+    body.${BUSY_CLASS} [data-base-ui-portal],
     body.${BUSY_CLASS} [data-testid="sheetDialog"],
     body.${BUSY_CLASS} [data-testid="mask"] { opacity: 0 !important; }
-  `;
-  document.head.appendChild(style);
+  `);
+  document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
 
   // 禁止アイコン（線の太さをXの他アイコンに合わせる。innerHTMLはTrusted Typesで弾かれ得るのでDOMで組み立てる）
   function makeIcon() {
@@ -97,23 +99,77 @@
     return null;
   }
 
-  function findBlockMenuItem() {
-    const byId = document.querySelector('[role="menu"] [data-testid="block"]');
-    if (byId) return byId;
-    // フォールバック: 文言で探す（「ブロック解除」「Unblock」は除外）
-    return [...document.querySelectorAll('[role="menu"] [role="menuitem"]')].find((el) => {
-      const t = el.textContent || '';
-      return (/ブロック/.test(t) && !/解除/.test(t)) || (/^Block @/.test(t.trim()));
-    }) || null;
+  // ---- XのDOMを読む ----
+  // Xは2026年11月ごろからWeb版を作り直したものに順次切り替えていて、新しい画面には data-testid がほぼ無い。
+  // 新旧どちらが出るかはアカウントごとに違うので、両方に対応する。
+
+  const isVisible = (el) => el.getClientRects().length > 0;
+
+  // 引用ポストは、新しい画面では親の <article> の中に <article> が入れ子になる。引用の側は対象にしない
+  const isQuoted = (article) =>
+    !!article.parentElement?.closest('article, [data-slot="embedded-tweet-frame"]');
+
+  // 「…」ボタン。新しい画面では、リポストや共有のボタン、返信欄のボタンも同じ data-slot を持つので除く
+  function findCaret(article) {
+    const old = article.querySelector('[data-testid="caret"]');
+    if (old) return old;
+    return [...article.querySelectorAll('[data-slot="xds-menu-trigger"][aria-haspopup="menu"]')].find((el) =>
+      !el.hasAttribute('data-engagement-action') && !el.hasAttribute('aria-pressed') &&
+      !el.closest('form, [data-composer], [data-slot="embedded-tweet-frame"]') &&
+      el.closest('article') === article) || null;
   }
 
-  function abort() {
+  // 新しい画面では文言で見分けるしかない（日本語と英語の表示に対応）
+  const isUnblockText = (t) => /ブロック.*解除/.test(t) || /^Unblock\b/i.test(t);
+  const isBlockText = (t) => (/ブロック/.test(t) && !/解除/.test(t)) || /^Block\b/i.test(t);
+  const textOf = (el) => (el.textContent || '').trim();
+
+  const openMenus = () => [...document.querySelectorAll('[role="menu"]')].filter(isVisible);
+  const findMenuItem = (test) => openMenus()
+    .flatMap((m) => [...m.querySelectorAll('[role="menuitem"]')]).find((el) => test(textOf(el))) || null;
+  const findBlockMenuItem = () =>
+    document.querySelector('[role="menu"] [data-testid="block"]') || findMenuItem(isBlockText);
+  const findUnblockMenuItem = () => findMenuItem(isUnblockText);
+
+  // 確認画面。写真の拡大表示などもdialogなので、そのポスト自身を含むものは除く
+  const openDialogs = (article) => [...document.querySelectorAll('[role="alertdialog"], [role="dialog"]')]
+    .filter((d) => isVisible(d) && !d.contains(article));
+  function findConfirmButton(article) {
+    const old = document.querySelector('[data-testid="confirmationSheetConfirm"]');
+    if (old) return old;
+    return openDialogs(article).flatMap((d) => [...d.querySelectorAll('button, [role="button"]')])
+      .find((el) => isBlockText(textOf(el))) || null;
+  }
+
+  // Xの画面がまた変わったときに原因を追えるよう、見つからなかった場所のHTMLをコンソールに残す
+  function report(msg, els) {
+    console.warn('[x-tweaks] ' + msg, els.map((el) => el.outerHTML));
+  }
+
+  function closePopup() {
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-    document.body.classList.remove(BUSY_CLASS);
+  }
+
+  // メニューを開き直して、ブロック済み（「ブロックを解除」が出る）かどうかを確かめる
+  async function isBlockedNow(article) {
+    closePopup();
+    if (!await waitFor(() => !openMenus().length && !openDialogs(article).length)) return false;
+    findCaret(article)?.click();
+    await waitFor(() => findUnblockMenuItem() || findBlockMenuItem());
+    const blocked = !!findUnblockMenuItem();
+    closePopup();
+    return blocked;
+  }
+
+  // ブロックしたポストはその場で消す
+  function hidePost(article) {
+    const cell = article.closest('[data-testid="cellInnerDiv"]') || article.closest('li[data-index]') ||
+      article.closest('[data-navigation-stop], [data-href*="/status/"]') || article;
+    cell.style.display = 'none';
   }
 
   async function blockFromTweet(article, btn) {
-    const caret = article.querySelector('[data-testid="caret"]');
+    const caret = findCaret(article);
     if (!caret) return;
 
     btn.disabled = true;
@@ -121,17 +177,26 @@
     try {
       caret.click();
 
-      const item = await waitFor(findBlockMenuItem);
-      if (!item) { abort(); flash(btn, '自分のポスト or 既にブロック済み'); return; }
+      await waitFor(() => findBlockMenuItem() || findUnblockMenuItem());
+      const item = findBlockMenuItem();
+      if (!item) {
+        if (!findUnblockMenuItem()) report('ブロックの項目が見つからない', openMenus());
+        closePopup(); flash(btn, '自分のポスト or 既にブロック済み'); return;
+      }
       item.click();
 
-      const confirm = await waitFor(() => document.querySelector('[data-testid="confirmationSheetConfirm"]'));
-      if (!confirm) { abort(); flash(btn, '確認ダイアログが見つからない'); return; }
-      confirm.click();
-
-      // ブロックしたポストはその場で消す
-      const cell = article.closest('[data-testid="cellInnerDiv"]') || article;
-      cell.style.display = 'none';
+      const confirm = await waitFor(() => findConfirmButton(article));
+      if (confirm) {
+        confirm.click();
+      } else {
+        // 確認なしでブロックが済んでいることもあり得るので、失敗と決める前に確かめる
+        const dialogs = openDialogs(article);
+        if (!await isBlockedNow(article)) {
+          report('確認ダイアログが見つからない', dialogs);
+          flash(btn, '確認ダイアログが見つからない'); return;
+        }
+      }
+      hidePost(article);
     } finally {
       await sleep(150);
       document.body.classList.remove(BUSY_CLASS);
@@ -164,8 +229,13 @@
   }
 
   function tweetId(article) {
-    const a = article.querySelector('a[href*="/status/"] time')?.closest('a');
-    return a?.href.match(/\/status\/(\d+)/)?.[1] || String(Date.now());
+    const urls = [
+      article.querySelector('a[href*="/status/"] time')?.closest('a').href,
+      // 新しい画面：一覧ではポストを包む要素が、個別ページではアドレス欄がポストの場所を持つ
+      article.closest('[data-href*="/status/"]')?.dataset.href,
+      location.pathname,
+    ];
+    return urls.map((u) => u?.match(/\/status\/(\d+)/)?.[1]).find(Boolean) || String(Date.now());
   }
 
   function seek(video, t) {
@@ -368,6 +438,11 @@
     }
   }
 
+  // Enter・スペースでボタンを押したとき、ポスト詳細に遷移しないように
+  function keepKey(e) {
+    if (e.key === 'Enter' || e.key === ' ') e.stopPropagation();
+  }
+
   function injectGif(article, caret) {
     if (article.querySelector('.' + GIF_CLASS) || !findGifUrl(article)) return;
     const btn = document.createElement('button');
@@ -381,14 +456,28 @@
       e.stopPropagation();
       saveGif(article, btn);
     });
+    btn.addEventListener('keydown', keepKey);
     // 🚫 の左隣に置く
     const block = article.querySelector('.' + BTN_CLASS + ':not(.' + GIF_CLASS + ')') || caret;
     block.parentElement.insertBefore(btn, block);
   }
 
+  // 新しい画面はサーバーが作ったHTMLを後からReactが引き継ぐ。その前にボタンを足すと、食い違いとみなされて
+  // ページ全体が描き直されるので、引き継ぎ（Reactの目印が付く）を待つ。目印が無くても10秒たてば足す
+  const HYDRATE_DEADLINE = Date.now() + 10000;
+  const isHydrated = (el) =>
+    Object.keys(el).some((k) => k.startsWith('__react')) || Date.now() > HYDRATE_DEADLINE;
+  let rescanTimer = 0;
+  function rescanSoon() {
+    // 引き継ぎではDOMが変わらず MutationObserver が動かないので、時間を置いて見直す
+    rescanTimer ||= setTimeout(() => { rescanTimer = 0; scan(); }, 200);
+  }
+
   function inject(article) {
-    const caret = article.querySelector('[data-testid="caret"]');
+    if (isQuoted(article)) return;
+    const caret = findCaret(article);
     if (!caret) return;
+    if (caret.dataset.testid !== 'caret' && !isHydrated(caret)) { rescanSoon(); return; }
     if (article.querySelector('.' + BTN_CLASS + ':not(.' + GIF_CLASS + ')')) { injectGif(article, caret); return; }
 
     const btn = document.createElement('button');
@@ -403,13 +492,16 @@
       blockFromTweet(article, btn);
     });
 
+    btn.addEventListener('keydown', keepKey);
+
     // 「…」ボタンの左隣（同じ横並びコンテナ内）に置く
     caret.parentElement.insertBefore(btn, caret);
     injectGif(article, caret);
   }
 
-  const scan = () => document.querySelectorAll('article[data-testid="tweet"]').forEach(inject);
+  const scan = () => document.querySelectorAll('article').forEach(inject);
 
-  new MutationObserver(scan).observe(document.body, { childList: true, subtree: true });
+  // 新しい画面は <body> ごと描き直されることがあるので、document を見張る
+  new MutationObserver(scan).observe(document, { childList: true, subtree: true });
   scan();
 })();
