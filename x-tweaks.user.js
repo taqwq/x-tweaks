@@ -114,8 +114,8 @@
     const old = article.querySelector('[data-testid="caret"]');
     if (old) return old;
     return [...article.querySelectorAll('[data-slot="xds-menu-trigger"][aria-haspopup="menu"]')].find((el) =>
-      !el.hasAttribute('data-engagement-action') && !el.hasAttribute('aria-pressed') &&
-      !el.closest('form, [data-composer], [data-slot="embedded-tweet-frame"]') &&
+      !el.hasAttribute('aria-pressed') &&
+      !el.closest('[data-engagement-action], form, [data-composer], [data-slot="embedded-tweet-frame"]') &&
       el.closest('article') === article) || null;
   }
 
