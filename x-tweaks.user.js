@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         X Tweaks
 // @namespace    taq.x-one-tap-block
-// @version      1.9
-// @description  タイムラインの各ポストに🚫ボタンを追加。1タップでブロック（メニュー→ブロック→確認 を自動で踏む）。GIF付きのポストには1タップで.gif保存するボタンも出す
+// @version      1.12
+// @description  タイムラインの各ポストに🚫ボタンを追加。1タップでブロック（メニュー→ブロック→確認 を自動で踏む）。GIF付きのポストには1タップで.gif保存するボタンも出す。しおりのボタンでポストをナレッジ用に保存する（ダウンロードに x-inbox-ID.json を落とす）
 // @match        https://x.com/*
 // @match        https://twitter.com/*
 // @run-at       document-idle
@@ -17,6 +17,9 @@
   const BTN_CLASS = 'otb-btn';
   const BUSY_CLASS = 'otb-busy';
   const GIF_CLASS = 'otb-gif';
+  const KEEP_CLASS = 'otb-keep';
+  const KEEP_TITLE = 'ナレッジに保存する';
+  const BLOCK_SEL = `.${BTN_CLASS}:not(.${GIF_CLASS}, .${KEEP_CLASS})`;
 
   // GIF変換の設定：幅の上限、1コマの長さ（1/100秒）、コマ数の上限
   const GIF_MAX_W = 480;
@@ -48,6 +51,9 @@
     .${GIF_CLASS}:focus-visible::before { box-shadow: 0 0 0 2px rgba(29, 155, 240, .5); }
     .${GIF_CLASS}[data-state="busy"] { color: rgb(29, 155, 240); animation: otb-pulse 1s ease-in-out infinite; cursor: progress; }
     @keyframes otb-pulse { 50% { opacity: .35; } }
+    .${KEEP_CLASS}:hover, .${KEEP_CLASS}[data-state="done"] { color: rgb(0, 186, 124); }
+    .${KEEP_CLASS}:hover::before { background-color: rgba(0, 186, 124, .1); }
+    .${KEEP_CLASS}:focus-visible::before { box-shadow: 0 0 0 2px rgba(0, 186, 124, .5); }
     body.${BUSY_CLASS} [role="menu"],
     body.${BUSY_CLASS} [data-testid="Dropdown"],
     body.${BUSY_CLASS} [role="alertdialog"],
@@ -87,6 +93,20 @@
     return svg;
   }
 
+  // 保存アイコン（しおり＋足す印）
+  function makeKeepIcon() {
+    const NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(NS, 'svg');
+    for (const [k, v] of Object.entries({
+      viewBox: '0 0 24 24', 'aria-hidden': 'true', fill: 'none',
+      stroke: 'currentColor', 'stroke-width': '1.75', 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+    })) svg.setAttribute(k, v);
+    const path = document.createElementNS(NS, 'path');
+    path.setAttribute('d', 'M6.25 4.75c0-.55.45-1 1-1h9.5c.55 0 1 .45 1 1v15.5L12 16.5l-5.75 3.75V4.75zM12 7.5v5.5M9.25 10.25h5.5');
+    svg.append(path);
+    return svg;
+  }
+
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   async function waitFor(fn, timeout = 2500) {
@@ -108,6 +128,10 @@
   // 引用ポストは、新しい画面では親の <article> の中に <article> が入れ子になる。引用の側は対象にしない
   const isQuoted = (article) =>
     !!article.parentElement?.closest('article, [data-slot="embedded-tweet-frame"]');
+
+  // 引用の中身や返信欄を除いた、そのポスト自身の要素だけを探す
+  const own = (article, sel) => [...article.querySelectorAll(sel)].find((el) =>
+    el.closest('article') === article && !el.closest(`form, [data-composer], [data-slot="embedded-tweet-frame"]`)) || null;
 
   // 「…」ボタン。新しい画面では、リポストや共有のボタン、返信欄のボタンも同じ data-slot を持つので除く
   function findCaret(article) {
@@ -228,15 +252,7 @@
     return null;
   }
 
-  function tweetId(article) {
-    const urls = [
-      article.querySelector('a[href*="/status/"] time')?.closest('a').href,
-      // 新しい画面：一覧ではポストを包む要素が、個別ページではアドレス欄がポストの場所を持つ
-      article.closest('[data-href*="/status/"]')?.dataset.href,
-      location.pathname,
-    ];
-    return urls.map((u) => u?.match(/\/status\/(\d+)/)?.[1]).find(Boolean) || String(Date.now());
-  }
+  const tweetId = (article) => findPost(article)?.id || String(Date.now());
 
   function seek(video, t) {
     return new Promise((res) => {
@@ -438,6 +454,67 @@
     }
   }
 
+  // ポストの場所 { author, id }
+  function findPost(article) {
+    const parse = (u) => {
+      const m = u?.match(/(?:^|\/)([A-Za-z0-9_]+)\/status\/(\d+)/);
+      return m && { author: m[1], id: m[2] };
+    };
+    const avatar = own(article, '[data-post-avatar] a[href^="/"]')?.getAttribute('href').match(/^\/([A-Za-z0-9_]+)\/?$/)?.[1];
+    const listed = parse(article.querySelector('a[href*="/status/"] time')?.closest('a').href) ||
+      parse(article.closest('[data-href*="/status/"]')?.dataset.href) ||
+      parse(own(article, 'a[id$="-time"]')?.href);
+    // 個別ページの主役のポストは場所を持たないので、アドレス欄から取る
+    const post = listed || parse(location.pathname);
+    if (!post) return null;
+    if (post.author === 'i') return avatar ? { author: avatar, id: post.id } : post; // /i/status/ID の形
+    // アドレス欄のポストと投稿者が違うなら、別のポストなので保存しない
+    if (!listed && avatar && avatar.toLowerCase() !== post.author.toLowerCase()) return null;
+    return post;
+  }
+
+  const findText = (article) =>
+    (article.querySelector('[data-testid="tweetText"]') || own(article, '[id$="-text"]') ||
+      own(article, '[lang]'))?.innerText ?? '';
+
+  // ---- 保存する（mev-radar の x-inbox へ） ----
+  // ポストの URL と本文を小さな JSON にして「ダウンロード」フォルダに落とす。
+  // mev-radar の自動収集（30分ごと）が x-inbox-*.json を拾い、本文を取り直して台帳に入れる。
+  function keepPost(article, btn) {
+    const post = findPost(article);
+    if (!post) {
+      report('ポストの URL が見つからない', [article]);
+      flash(btn, 'ポストの URL が見つからない', KEEP_TITLE);
+      return;
+    }
+    const data = {
+      url: `https://x.com/${post.author}/status/${post.id}`,
+      id: post.id,
+      author: post.author,
+      text: findText(article),
+      kept_at: new Date().toISOString(),
+    };
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' }));
+    a.download = `x-inbox-${post.id}.json`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    btn.dataset.state = 'done';
+    btn.title = '保存した';
+  }
+
+  function injectKeep(article, block) {
+    const btn = document.createElement('button');
+    btn.className = `${BTN_CLASS} ${KEEP_CLASS}`;
+    btn.type = 'button';
+    btn.appendChild(makeKeepIcon());
+    btn.title = KEEP_TITLE;
+    btn.setAttribute('aria-label', KEEP_TITLE);
+    btn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); keepPost(article, btn); });
+    btn.addEventListener('keydown', keepKey);
+    block.before(btn);
+  }
+
   // Enter・スペースでボタンを押したとき、ポスト詳細に遷移しないように
   function keepKey(e) {
     if (e.key === 'Enter' || e.key === ' ') e.stopPropagation();
@@ -458,7 +535,7 @@
     });
     btn.addEventListener('keydown', keepKey);
     // 🚫 の左隣に置く
-    const block = article.querySelector('.' + BTN_CLASS + ':not(.' + GIF_CLASS + ')') || caret;
+    const block = article.querySelector(BLOCK_SEL) || caret;
     block.parentElement.insertBefore(btn, block);
   }
 
@@ -478,7 +555,7 @@
     const caret = findCaret(article);
     if (!caret) return;
     if (caret.dataset.testid !== 'caret' && !isHydrated(caret)) { rescanSoon(); return; }
-    if (article.querySelector('.' + BTN_CLASS + ':not(.' + GIF_CLASS + ')')) { injectGif(article, caret); return; }
+    if (article.querySelector(BLOCK_SEL)) { injectGif(article, caret); return; }
 
     const btn = document.createElement('button');
     btn.className = BTN_CLASS;
@@ -496,6 +573,7 @@
 
     // 「…」ボタンの左隣（同じ横並びコンテナ内）に置く
     caret.parentElement.insertBefore(btn, caret);
+    injectKeep(article, btn);
     injectGif(article, caret);
   }
 
